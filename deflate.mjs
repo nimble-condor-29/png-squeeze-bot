@@ -308,3 +308,203 @@ export function zlibOwn(raw, blockBytes = 131072, maxChain = 4096, goodLen = 258
 
 
 export { encodeBlock, BitWriter, codeLengths, codesFromLengths, CL_ORDER };
+
+// ---- Optimal-parse (zopfli-style DP) ----
+// Self-written shortest-path parse: cost of each token from Huffman code
+// lengths (bits), literal and match choices relaxed forward; backtrack
+// rebuilds the token stream. Only code-boundary match lengths are relaxed
+// (within one length code, the longest length dominates at equal bit cost),
+// which keeps the DP linear-ish in the match length.
+const FIXED_LIT_LEN = new Uint8Array(288);
+for (let i = 0; i < 144; i++) FIXED_LIT_LEN[i] = 8;
+for (let i = 144; i < 256; i++) FIXED_LIT_LEN[i] = 9;
+for (let i = 256; i < 280; i++) FIXED_LIT_LEN[i] = 7;
+for (let i = 280; i < 288; i++) FIXED_LIT_LEN[i] = 8;
+const FIXED_DIST_LEN = new Uint8Array(30).fill(5);
+
+export function optimalParse(data, litLen, distLen, maxChain = 256, goodLen = 32, inhThreshold = 16, skipDist = 2048, budget = 8) {
+  const n = data.length;
+  const cost = new Float64Array(n + 1);
+  cost.fill(Infinity);
+  cost[0] = 0;
+  const prevLen = new Int32Array(n + 1);
+  const prevDist = new Int32Array(n + 1);
+  const head = new Int32Array(HASH_SIZE).fill(-1);
+  const prev = new Int32Array(n).fill(-1);
+  const codeMax = new Int32Array(29);
+  for (let c = 0; c < 29; c++) codeMax[c] = c === 28 ? 258 : LEN_BASE[c + 1] - 1;
+
+  const relax = (i, ci, len, dist) => {
+    const [dc, de] = distCode(dist);
+    const dcost = distLen[dc] + de;
+    let lastL = -1;
+    for (let c = 0; c < 29; c++) {
+      if (LEN_BASE[c] > len) break;
+      const L = len < codeMax[c] ? len : codeMax[c];
+      if (L === lastL) continue;
+      lastL = L;
+      const nc = ci + litLen[257 + c] + LEN_EXTRA[c] + dcost;
+      const j = i + L;
+      if (nc < cost[j]) { cost[j] = nc; prevLen[j] = L; prevDist[j] = dist; }
+    }
+  };
+
+  // Match inheritance: the best match at i-1 of length L guarantees a match
+  // of length L-1 at the same distance at i, so in repetitive regions the
+  // chain walk can be skipped once the inherited match is good enough.
+  let inhLen = 0, inhDist = 0;
+  for (let i = 0; i < n; i++) {
+    const ci = cost[i];
+    const lc = ci + litLen[data[i]];
+    if (lc < cost[i + 1]) { cost[i + 1] = lc; prevLen[i + 1] = 1; prevDist[i + 1] = 0; }
+    if (i + 3 <= n) {
+      const h = ((data[i] << 10) ^ (data[i + 1] << 5) ^ data[i + 2]) & HASH_MASK;
+      let cand = head[h];
+      let chain = 0;
+      let bestLen = 2, bestDist = 0;
+      let nearLen = 2, nearDist = 0;
+      const maxLen = Math.min(258, n - i);
+      const d0 = data[i], d1 = data[i + 1];
+      if (inhLen > 1) {
+        // inherited match, try to extend it by direct comparison
+        let len = inhLen - 1;
+        const src = i - inhDist;
+        while (len < maxLen && data[i + len] === data[src + len]) len++;
+        if (len >= 3) {
+          bestLen = len; bestDist = inhDist;
+          if (inhDist <= 1024) { nearLen = len; nearDist = inhDist; }
+        }
+      }
+      // With a good inherited match at a near distance, the walk cannot
+      // improve the distance trade-off enough to matter: skip it. With a
+      // good inherited match at a far distance, only the nearest few chain
+      // entries can improve it (chain order is nearest-first); with a poor
+      // inherited match, search deeply.
+      let limit = bestLen >= inhThreshold ? budget : maxChain;
+      if (bestLen >= inhThreshold && inhDist <= skipDist) limit = 0;
+      while (cand >= 0 && chain < limit) {
+        const d = i - cand;
+        if (d > 32768) break;
+        if (data[cand] === d0 && data[cand + 1] === d1) {
+          // Quick reject: to beat the current best length the candidate
+          // must match the byte at offset bestLen. One comparison rejects
+          // most candidates in flat regions instead of ~bestLen of them.
+          // (Only skipped when the candidate could still improve the near
+          // match: dist <= 1024 while nearLen < bestLen.)
+          if (bestLen >= 3 && bestLen < maxLen && data[cand + bestLen] !== data[i + bestLen]
+              && (d > 1024 || nearLen >= bestLen)) {
+            cand = prev[cand];
+            chain++;
+            continue;
+          }
+          // Only a match longer than the current best can improve it: cap
+          // the first comparison at bestLen+1, extend only on reaching it.
+          let len = 2;
+          const cap = bestLen + 1 < maxLen ? bestLen + 1 : maxLen;
+          while (len < cap && data[cand + len] === data[i + len]) len++;
+          if (len === cap && cap < maxLen) {
+            while (len < maxLen && data[cand + len] === data[i + len]) len++;
+          }
+          if (len > bestLen || (len === bestLen && d < bestDist)) { bestLen = len; bestDist = d; }
+          if (d <= 1024 && (len > nearLen || (len === nearLen && d < nearDist))) { nearLen = len; nearDist = d; }
+          if (len >= maxLen) break;
+          if (bestLen >= goodLen && limit === maxChain) limit = chain + (maxChain >> 2) + 1;
+        }
+        cand = prev[cand];
+        chain++;
+      }
+      if (bestLen >= 3) relax(i, ci, bestLen, bestDist);
+      if (nearLen >= 3 && nearDist !== bestDist) relax(i, ci, nearLen, nearDist);
+      inhLen = bestLen >= 3 ? bestLen : 0;
+      inhDist = bestDist;
+      prev[i] = head[h];
+      head[h] = i;
+    } else {
+      inhLen = 0; inhDist = 0;
+    }
+  }
+  const lits = [], lens = [], dists = [];
+  let j = n;
+  while (j > 0) {
+    const L = prevLen[j];
+    const D = prevDist[j];
+    if (L === 1) { lits.push(data[j - 1]); lens.push(0); dists.push(0); }
+    else { lits.push(0); lens.push(L); dists.push(D); }
+    j -= L;
+  }
+  lits.reverse(); lens.reverse(); dists.reverse();
+  return { lits, lens, dists };
+}
+
+function lengthsFromTokens(toks) {
+  const litFreq = new Uint32Array(288);
+  const distFreq = new Uint32Array(30);
+  for (let t = 0; t < toks.lits.length; t++) {
+    if (toks.lens[t] === 0) litFreq[toks.lits[t]]++;
+    else {
+      const [lc] = lenCode(toks.lens[t]);
+      litFreq[lc]++;
+      const [dc] = distCode(toks.dists[t]);
+      distFreq[dc]++;
+    }
+  }
+  litFreq[256]++;
+  let distUsed = 0;
+  for (let i = 0; i < 30; i++) if (distFreq[i] > 0) distUsed++;
+  if (distUsed === 0) distFreq[0] = 1;
+  if (distUsed === 1) { for (let i = 0; i < 30; i++) if (distFreq[i] === 0) { distFreq[i] = 1; break; } }
+  return { litLen: codeLengths(litFreq, 15), distLen: codeLengths(distFreq, 15) };
+}
+
+export function deflateTokens(toks, blockBytes = 131072) {
+  const w = new BitWriter();
+  let start = 0, consumed = 0;
+  const starts = [0];
+  const ends = [];
+  for (let t = 0; t < toks.lits.length; t++) {
+    consumed += toks.lens[t] === 0 ? 1 : toks.lens[t];
+    if (consumed >= blockBytes) { ends.push(t + 1); starts.push(t + 1); consumed = 0; }
+  }
+  ends.push(toks.lits.length);
+  for (let b = 0; b < starts.length; b++) {
+    encodeBlock(w, toks, b === starts.length - 1, starts[b], ends[b]);
+  }
+  return w.finish();
+}
+
+export function deflateOptimal(data, blockBytes = 131072, maxChain = 256, goodLen = 32, passes = 2, inhThreshold = 16) {
+  let toks = optimalParse(data, FIXED_LIT_LEN, FIXED_DIST_LEN, maxChain, goodLen, inhThreshold);
+  for (let p = 1; p < passes; p++) {
+    const { litLen, distLen } = lengthsFromTokens(toks);
+    toks = optimalParse(data, litLen, distLen, maxChain, goodLen, inhThreshold);
+  }
+  return deflateTokens(toks, blockBytes);
+}
+
+// One DP pass seeded by the cheap lazy tokeniser's frequencies: the lazy
+// pass is fast and its token frequencies are a good cost model, so a
+// second DP pass buys little.
+export function deflateOptimalLazySeed(data, blockBytes = 131072, maxChain = 1024, goodLen = 258, lazyChain = 1024, inhThreshold = 16, skipDist = 2048, budget = 8) {
+  const seed = tokenize(data, lazyChain, 258);
+  const { litLen, distLen } = lengthsFromTokens(seed);
+  const toks = optimalParse(data, litLen, distLen, maxChain, goodLen, inhThreshold, skipDist, budget);
+  return deflateTokens(toks, blockBytes);
+}
+
+export function zlibOptimal(raw, blockBytes = 131072, maxChain = 256, goodLen = 32, passes = 2) {
+  const d = deflateOptimal(raw, blockBytes, maxChain, goodLen, passes);
+  const out = new Uint8Array(d.length + 6);
+  out[0] = 0x78; out[1] = 0x9c;
+  out.set(d, 2);
+  new DataView(out.buffer).setUint32(2 + d.length, adler32(raw));
+  return out;
+}
+
+export function zlibOptimalSeed(raw, blockBytes = 131072, maxChain = 1024, goodLen = 258, lazyChain = 256, inhThreshold = 64) {
+  const d = deflateOptimalLazySeed(raw, blockBytes, maxChain, goodLen, lazyChain, inhThreshold, 0, 8);
+  const out = new Uint8Array(d.length + 6);
+  out[0] = 0x78; out[1] = 0x9c;
+  out.set(d, 2);
+  new DataView(out.buffer).setUint32(2 + d.length, adler32(raw));
+  return out;
+}

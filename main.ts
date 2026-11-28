@@ -6,7 +6,7 @@
 import { inflateSync, deflateSync } from 'node:zlib';
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { zlibOwn } from './deflate.mjs';
+import { zlibOptimalSeed } from './deflate.mjs';
 
 const W = 1280;
 const H = 720;
@@ -338,7 +338,11 @@ function encode(rgba) {
     }
   }
   // Final compression of the winner: node's zlib level 9 (memLevel 9/8) and
-  // the own lazy-matching deflate (chain 1024); keep the smallest stream.
+  // the own optimal-parse deflate (DP shortest-path parse, lazy-seeded
+  // Huffman costs; chain 1024, budget 8 near candidates when the inherited
+  // match is good). The DP threshold is deeper (64) on small streams
+  // (<=1.5 MB: palette/grey, where it gains most) than on large ones (48),
+  // to keep the 1-CPU wall well under 60 s. Keep the smallest stream.
   let z9 = null;
   for (const opts of [
     { level: 9, memLevel: 9 },
@@ -347,7 +351,8 @@ function encode(rgba) {
     const z = deflateSync(best.data, opts);
     if (z9 === null || z.length < z9.length) z9 = z;
   }
-  const zo = zlibOwn(best.data, 131072, 1024, 258);
+  const dpThresh = best.data.length <= 1500000 ? 64 : 48;
+  const zo = zlibOptimalSeed(best.data, 131072, 1024, 258, 256, dpThresh);
   if (zo.length < z9.length) z9 = zo;
   const chunks = [['IHDR', ihdrOf(best.form.ct)]];
   if (best.form.plte) chunks.push(['PLTE', best.form.plte]);
